@@ -1,0 +1,86 @@
+# Compila las partes en Rust de las extensiones de Windows y las publica en el
+# release `windows-rust`, de donde las baja Vermar al instalar una extensión.
+# Cada programa se llama `<extensión>--<carpeta con guiones>.exe`
+# (rust/ruler de Ruler → ruler--rust-ruler.exe).
+name: Programas en Rust para Vermar
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'ver0nica1/raycast-extensions'
+    runs-on: windows-latest
+    strategy:
+      # Si una no compila, las demás siguen.
+      fail-fast: false
+      matrix:
+        extension:
+          - arcane-wallpaper
+          - blip-raycast
+          - brave
+          - brightness-control
+          - browser-tabs
+          - clean-keyboard
+          - coffee
+          - color-picker
+          - helium
+          - input-switcher
+          - lunaris
+          - media-switcher
+          - moodist
+          - raycast-wallpaper
+          - ruler
+          - soundboard
+          - winget
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: extensions/${{ matrix.extension }}
+      - name: Compilar
+        shell: pwsh
+        env:
+          EXTENSION: ${{ matrix.extension }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/programas"
+          $root = Resolve-Path "extensions/$env:EXTENSION"
+          foreach ($toml in Get-ChildItem $root -Recurse -Filter Cargo.toml) {
+            Push-Location $toml.DirectoryName
+            $locked = @(if (Test-Path Cargo.lock) { '--locked' })
+            $lines = cargo build --release @locked --message-format=json
+            if ($LASTEXITCODE -ne 0) { throw "No compiló $toml" }
+            $exe = $lines | Where-Object { $_ -match '"compiler-artifact"' } |
+              ForEach-Object { ($_ | ConvertFrom-Json).executable } | Where-Object { $_ } | Select-Object -Last 1
+            Pop-Location
+            $name = [IO.Path]::GetRelativePath($root, $toml.DirectoryName) -replace '[\\/]', '-'
+            Copy-Item $exe "$out/${env:EXTENSION}--$name.exe"
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.extension }}
+          path: ${{ runner.temp }}/programas/*.exe
+
+  publish:
+    needs: build
+    # También si alguna no compiló: se publican las que sí.
+    if: ${{ !cancelled() && github.repository == 'ver0nica1/raycast-extensions' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: programas
+          merge-multiple: true
+      - name: Publicar
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view windows-rust > /dev/null 2>&1 ||
+            gh release create windows-rust --title "Programas en Rust para Windows" --notes "Los baja Vermar al instalar una extensión."
+          gh release upload windows-rust programas/*.exe --clobber

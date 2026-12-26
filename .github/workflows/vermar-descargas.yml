@@ -1,0 +1,73 @@
+# Una vez al día guarda cuántas descargas tiene en Raycast cada extensión de
+# Windows, en el release `descargas`. De ahí las toma la Tienda de Vermar:
+#   { "slack": 383378, "notion": 314211, … }   (por la carpeta en `extensions/`)
+name: Descargas para Vermar
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency: vermar-descargas
+
+jobs:
+  descargas:
+    if: github.repository == 'ver0nica1/raycast-extensions'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Leer las descargas
+        shell: node {0}
+        run: |
+          const fs = require("fs");
+          const API = "https://backend.raycast.com/api/v1";
+          // No salen en la lista: se piden aparte.
+          const UNLISTED = ["rolandleth/kill-process", "thomas/color-picker", "keito4/spark-mail"];
+
+          async function get(path) {
+            for (let attempt = 1; ; attempt++) {
+              try {
+                const res = await fetch(`${API}/${path}`, { signal: AbortSignal.timeout(60_000) });
+                if (!res.ok) throw new Error(`HTTP ${res.status}: ${path}`);
+                return await res.json();
+              } catch (e) {
+                if (attempt >= 4) throw e;
+                await new Promise((r) => setTimeout(r, 5_000 * attempt));
+              }
+            }
+          }
+
+          (async () => {
+            const found = [];
+            for (let page = 1; ; page++) {
+              const { data } = await get(`store_listings?page=${page}&per_page=500`);
+              if (!data.length) break;
+              found.push(...data.filter((e) => e.platforms?.includes("Windows")));
+            }
+            for (const name of UNLISTED) found.push(await get(`extensions/${name}`));
+
+            const downloads = {};
+            for (const e of found) {
+              const folder = (e.relative_path || "").split("/")[1] || e.name;
+              if (Number.isSafeInteger(e.download_count)) downloads[folder] = e.download_count;
+            }
+            // Si Raycast cambió algo, se quedan los números de ayer.
+            const count = Object.keys(downloads).length;
+            if (count < 500) throw new Error(`Solo llegaron ${count} extensiones.`);
+            fs.writeFileSync("downloads.json", JSON.stringify(downloads));
+            console.log(`${count} extensiones.`);
+          })().catch((e) => {
+            console.error(e);
+            process.exit(1);
+          });
+      - name: Publicar
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view descargas > /dev/null 2>&1 ||
+            gh release create descargas --latest=false --title "Descargas en Raycast" --notes "Los números que muestra la Tienda de Vermar. Se actualizan una vez al día."
+          gh release upload descargas downloads.json --clobber
